@@ -1,10 +1,10 @@
 # Bypass Kit 0.1 Mobile — VPN-клиент для Android: Обход DPI (ByeDPI), Свой сервер, Cloudflare Workers
 
-Мобильная версия **Bypass Kit** для телефонов на Android 8.0+ (отдельный проект; Windows-версия — в репозитории [BypassKit](../../..) / `Terir66/BypassKit`). Весь трафик телефона идёт через системный VPN-интерфейс (`Android VpnService`), внутри которого работают **sing-box 1.14.12** (libbox) и **ByeDPI 0.17.3**. Интерфейс на русском языке, две темы оформления (светлая и тёмная).
+Мобильная версия **Bypass Kit** для телефонов на Android 8.0+ (отдельный проект; Windows-версия — в репозитории [Terir66/BypassKit](https://github.com/Terir66/BypassKit)). Весь трафик телефона идёт через системный VPN-интерфейс (`Android VpnService`), внутри которого работают **sing-box 1.14.12** (libbox) и **ByeDPI 0.17.3**. Интерфейс на русском языке, две темы оформления (светлая и тёмная).
 
 ## Скачать
 
-Готовые APK — в разделе **Releases**: [Bypass Kit 0.1 для Android](../../releases/latest).
+Готовые APK — в разделе **Releases**: [Bypass Kit 0.1 для Android](https://github.com/Terir66/BypassKit-Mobile/releases/latest).
 
 | Файл | Для кого | Размер |
 |---|---|---|
