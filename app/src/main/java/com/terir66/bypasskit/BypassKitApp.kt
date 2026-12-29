@@ -21,7 +21,7 @@ class BypassKitApp : Application() {
             opt.setDebug(false)
             opt.setCrashReportSource("")
             opt.setAppVersion("1")
-            opt.setAppMarketingVersion("0.2")
+            opt.setAppMarketingVersion("0.3")
             opt.setOomKillerEnabled(false)
             opt.setOomKillerDisabled(true)
             opt.setPowerReportEnabled(false)

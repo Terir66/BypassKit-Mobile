@@ -43,7 +43,7 @@ enum class Screen { Main, Settings, Log }
 data class UiState(
     val screen: Screen = Screen.Main,
     val theme: String = "light",
-    val version: String = "0.2",
+    val version: String = "0.3",
     // подключение
     val mode: String = "dpi",
     val busy: Boolean = false,
@@ -155,7 +155,16 @@ object AppController {
         var mode = prefs.getString("mode", "dpi") ?: "dpi"
         if (mode !in listOf("dpi", "link", "cf")) mode = "dpi"
         val theme = prefs.getString("theme", "light") ?: "light"
-        val stack = prefs.getString("stack", "gvisor") ?: "gvisor"
+        val savedStack = prefs.getString("stack", "gvisor") ?: "gvisor"
+        // одноразовая миграция: в 0.1 по умолчанию сохранялся «mixed», который на Android может не поднимать трафик
+        var stack = if (savedStack == "mixed") "mixed" else "gvisor"
+        if (!prefs.getBoolean("stack_v3_migrated", false)) {
+            if (stack == "mixed") {
+                stack = "gvisor"
+                prefs.edit().putString("stack", "gvisor").apply()
+            }
+            prefs.edit().putBoolean("stack_v3_migrated", true).apply()
+        }
         var cfUuid = prefs.getString("cf_uuid", "") ?: ""
         var cfPath = prefs.getString("cf_path", "") ?: ""
         if (cfUuid.isEmpty()) {
@@ -172,7 +181,7 @@ object AppController {
             verifyAfter = prefs.getBoolean("verify_after_connect", true),
             doh = prefs.getString("doh", "cloudflare") ?: "cloudflare",
             mtu = prefs.getInt("mtu", 1500),
-            stack = if (stack == "mixed") "mixed" else "gvisor",
+            stack = stack,
             strictRoute = prefs.getBoolean("strict_route", true),
             directBypass = prefs.getString("direct_bypass", "") ?: "",
             verboseLog = prefs.getBoolean("verbose_log", false),
@@ -397,13 +406,20 @@ object AppController {
         selectDpiIndex(index)
     }
 
+    /** Максимум способов, проверяемых за один «Подобрать» в режиме «Обход DPI». */
+    const val DPI_SCAN_MAX = 60
+    private const val DPI_SCAN_TIME_MS = 90_000L
+
+    /** Способ достаточно хорош для подключения: YouTube 6/6 и Discord не меньше 6/7. */
+    private fun dpiGoodEnough(r: DpiCheckResult): Boolean = r.ok && !r.cancelled && r.yt >= 6 && r.dc >= 6
+
     fun maybeAutoDpiCheck(startup: Boolean) {
         val s = _state.value
         if (s.mode != "dpi" || s.busy || s.dpiScanning || s.linkProbing || s.activeMode != null) return
         if (!s.autoProbe) return
         val m = currentDpi() ?: return
         val r = s.dpiResults[m.args]
-        if (r != null && r.ok && !r.cancelled) return
+        if (r != null && dpiGoodEnough(r)) return
         if (!startup && lastDpiProofArgs == m.args) return
         lastDpiProofArgs = m.args
         log("Автопроверка способа обхода DPI: «${m.name}»…")
@@ -425,44 +441,47 @@ object AppController {
         dpiSeq++
         val seq = dpiSeq
         val cancel = AtomicBoolean(false)
+        val stopScan = AtomicBoolean(false)
         dpiCancel = cancel
         dpiProcs.clear()
         dpiAutoPending = auto && single
         val total = todo.size
+        // за один «Подобрать» проверяем не больше DPI_SCAN_MAX способов (и не дольше DPI_SCAN_TIME_MS)
+        val scanLimit = if (single) 1 else minOf(total, DPI_SCAN_MAX)
         _state.update {
             it.copy(
-                dpiScanning = true, dpiScanSingle = single, dpiDone = 0, dpiTotal = total,
+                dpiScanning = true, dpiScanSingle = single, dpiDone = 0, dpiTotal = scanLimit,
                 dpiCheckName = todo[0].name, dpiBest = null,
             )
         }
         if (single) log("Проверка способа «${todo[0].name}»: YouTube 6 + Discord 7…")
-        else log("Подбор способа обхода DPI: проверяю $total способов (YouTube 6 + Discord 7)…")
+        else log("Подбор способа обхода DPI: проверяю до $scanLimit из $total способов (YouTube 6 + Discord 7)…")
 
         scope.launch {
             val ips = withContext(Dispatchers.Default) { DpiProber.resolveAll() }
             val next = AtomicInteger(0)
-            val workers = if (single) 1 else 2
-            val runIdx = ConcurrentHashMap<Int, DpiCheckResult>()
+            val workers = if (single) 1 else 4
+            val startedAt = System.currentTimeMillis()
             coroutineScope {
                 repeat(workers) { wid ->
                     launch(Dispatchers.IO) {
                         val basePort = 18950 + wid * 4
-                        while (isActive && !cancel.get()) {
+                        while (isActive && !cancel.get() && !stopScan.get()) {
+                            if (!single && System.currentTimeMillis() - startedAt > DPI_SCAN_TIME_MS) break
                             val k = next.getAndIncrement()
-                            if (k >= todo.size) break
+                            if (k >= todo.size || k >= scanLimit) break
                             val m = todo[k]
                             val r = DpiProber.probeMethod(
-                                app, m.args, basePort, ips, timeoutMs = 5000, retryTimeoutMs = 7500, cancel = cancel,
+                                app, m.args, basePort, ips, timeoutMs = 4000, retryTimeoutMs = 4500, cancel = cancel,
                                 onProcess = { p -> if (p != null) dpiProcs[wid * 1000 + k] = p else dpiProcs.remove(wid * 1000 + k) },
                             )
                             if (r.cancelled && r.total == 0) continue
-                            runIdx[k] = r
                             withContext(Dispatchers.Main.immediate) {
                                 if (seq != dpiSeq) return@withContext
-                                onDpiResult(seq, single, k, todo, r)
+                                onDpiResult(seq, single, k, todo, r, stopScan)
                             }
-                            if (r.total >= 13 && !r.cancelled) {
-                                cancel.set(true)
+                            if (dpiGoodEnough(r)) {
+                                stopScan.set(true)
                                 break
                             }
                         }
@@ -470,29 +489,35 @@ object AppController {
                 }
             }
             withContext(Dispatchers.Main.immediate) {
-                if (seq == dpiSeq && _state.value.dpiScanning) finishDpiScan(seq, single, todo, runIdx)
+                if (seq == dpiSeq && _state.value.dpiScanning) finishDpiScan(seq, single, todo, emptyMap())
             }
         }
     }
 
-    private fun onDpiResult(seq: Int, single: Boolean, k: Int, todo: List<DpiMethod>, r: DpiCheckResult) {
+    private fun onDpiResult(
+        seq: Int, single: Boolean, k: Int, todo: List<DpiMethod>, r: DpiCheckResult, stopScan: AtomicBoolean,
+    ) {
         val m = todo.getOrNull(k) ?: return
         val s = _state.value
         if (!s.dpiScanning || seq != dpiSeq) return
-        val res = if (r.cancelled && r.total == 0) r else r
         val results = s.dpiResults.toMutableMap()
-        results[m.args] = res
+        results[m.args] = r
         val done = (s.dpiDone + 1).coerceAtMost(s.dpiTotal)
-        val bestSoFar = maxOf(s.dpiBest ?: 0, if (!res.cancelled) res.total else 0)
+        val bestSoFar = maxOf(s.dpiBest ?: 0, if (!r.cancelled) r.total else 0)
         _state.update { it.copy(dpiResults = results, dpiDone = done, dpiBest = bestSoFar) }
-        if (res.ok && !res.cancelled) {
-            val mark = if (res.total >= 13) "OK " else "нет"
-            log("[$mark] ${m.name}: сайты ${res.total}/13 (YouTube ${res.yt}/6, Discord ${res.dc}/7) · ${res.ms / 1000.0} с")
-        } else if (!res.ok) {
-            log("[ошибка] ${m.name}: ${res.err.ifEmpty { "не удалось проверить" }}")
+        if (r.ok && !r.cancelled) {
+            val mark = if (r.total >= 13) "OK " else "нет"
+            val fails = if (r.fails.isEmpty()) "" else " · не прошли: ${r.fails.take(3).joinToString(", ")}"
+            log("[$mark] ${m.name}: сайты ${r.total}/13 (YouTube ${r.yt}/6, Discord ${r.dc}/7) · ${r.ms / 1000.0} с$fails")
+        } else if (!r.ok) {
+            log("[ошибка] ${m.name}: ${r.err.ifEmpty { "не удалось проверить" }}")
         }
-        if (res.ok && !res.cancelled && res.total >= 13) {
-            // ранняя остановка: способ набрал 13 из 13
+        if (single) {
+            // одиночная проверка: НЕ запускаем автоматически перебор всего списка
+            if (r.ok && !r.cancelled) finishDpiScan(seq, single, todo, emptyMap(), winnerArgs = m.args)
+        } else if (dpiGoodEnough(r)) {
+            // достаточно для подключения (YouTube 6/6 и Discord >= 6/7) — останавливаем подбор
+            stopScan.set(true)
             finishDpiScan(seq, single, todo, emptyMap(), winnerArgs = m.args)
         }
     }
@@ -514,30 +539,30 @@ object AppController {
             for (m in todo) {
                 val r = results[m.args] ?: continue
                 if (!r.ok || r.cancelled) continue
-                if (best == null || r.total > best.total || (r.total == best.total && r.ms < best.ms)) {
+                if (best == null || r.total > best.total ||
+                    (r.total == best.total && (r.yt > best.yt || (r.yt == best.yt && r.ms < best.ms)))
+                ) {
                     best = r; bestArgs = m.args
                 }
             }
         }
         if (single) {
+            dpiAutoPending = false
             if (best != null && bestArgs != null) {
                 val m = s.dpiMethods.firstOrNull { it.args == bestArgs }
                 log("Проверка «${m?.name ?: "способ"}»: сайты ${best.total} из 13 (YouTube ${best.yt}/6, Discord ${best.dc}/7).")
-                if (dpiAutoPending && best.total < 13) {
-                    dpiAutoPending = false
-                    _state.update { it.copy(dpiScanning = false) }
-                    log("Способ не набрал 13 из 13 — подбираю лучший автоматически…")
-                    startDpiScan(single = false, auto = true)
-                    return
+                if (!dpiGoodEnough(best)) {
+                    if (best.total <= 0) log("Способ не работает — нажмите «Подобрать», чтобы найти рабочий.")
+                    else log("Способ работает частично — нажмите «Подобрать», чтобы найти лучший.")
                 }
             } else {
                 log("Не удалось проверить способ — проверьте подключение к интернету.")
             }
-            dpiAutoPending = false
             _state.update { it.copy(dpiScanning = false) }
             return
         }
-        // полный подбор
+        // подбор по списку (ограничен DPI_SCAN_MAX способами / DPI_SCAN_TIME_MS)
+        val checked = results.count { r -> r.value.ok && !r.value.cancelled && todo.any { it.args == r.key } }
         if (bestArgs != null && best != null) {
             val m = s.dpiMethods.firstOrNull { it.args == bestArgs }
             val idx = s.dpiMethods.indexOfFirst { it.args == bestArgs }
@@ -547,10 +572,10 @@ object AppController {
                 _state.update { it.copy(dpiSelected = idx) }
                 persist()
             }
-            log("Подбор способа завершён: лучший — «${m?.name ?: "способ"}» — сайты ${best.total} из 13 (YouTube ${best.yt}/6, Discord ${best.dc}/7), ${best.ms / 1000.0} с.")
-            if (best.total < 13) log("Ни один способ не набрал 13 из 13 — выбран лучший из проверенных.")
-        } else if (!dpiCancel.get()) {
-            log("Не удалось проверить способы — проверьте подключение к интернету.")
+            log("Подбор способа завершён: проверено $checked, лучший — «${m?.name ?: "способ"}» — сайты ${best.total} из 13 (YouTube ${best.yt}/6, Discord ${best.dc}/7), ${best.ms / 1000.0} с.")
+            if (!dpiGoodEnough(best)) log("Способ с YouTube 6/6 и Discord 6/7 не найден — выбран лучший из проверенных.")
+        } else {
+            log("Подбор способа завершён: рабочих способов не найдено (проверено $checked).")
         }
         _state.update { it.copy(dpiScanning = false) }
     }
@@ -1095,7 +1120,10 @@ object AppController {
                 verifyJob = scope.launch {
                     val result: Pair<Boolean, String?> = withContext(Dispatchers.IO) {
                         if (ev.mode == "dpi") {
-                            val (code, _) = Net.httpGet("https://www.youtube.com/", 14000)
+                            val (code, info) = Net.httpGet("https://www.youtube.com/", 14000)
+                            if (code !in 200..399) {
+                                log("YouTube через VPN не открылся: ${if (code == 0) "нет ответа (${info.take(80)})" else "HTTP $code"}")
+                            }
                             Pair(code in 200..399, null)
                         } else {
                             val (code, body) = Net.httpGet("https://api.ipify.org", 14000)
