@@ -1,0 +1,27 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Рабочие файлы и локальные артефакты сборки (эмулятор, NDK, ключи, скриншоты)
+work/
+dist/
+*.log
+
+# Ключ подписи release-сборки не хранится в репозитории
+keystore.properties
+*.jks
+*.keystore
+
+# libbox.aar (114 МБ) скачивается отдельно — см. README, раздел «Сборка из исходников»
+app/libs/*.aar
+
+# Дубликат libbox.aar в корне (не используется)
+libs/
