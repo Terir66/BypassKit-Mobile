@@ -9,9 +9,11 @@ import android.content.SharedPreferences
 import android.net.VpnService
 import com.terir66.bypasskit.vpn.VpnEvent
 import com.terir66.bypasskit.vpn.VpnRuntime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -41,7 +43,7 @@ enum class Screen { Main, Settings, Log }
 data class UiState(
     val screen: Screen = Screen.Main,
     val theme: String = "light",
-    val version: String = "0.1",
+    val version: String = "0.2",
     // подключение
     val mode: String = "dpi",
     val busy: Boolean = false,
@@ -51,6 +53,8 @@ data class UiState(
     val ipText: String = "—",
     val checkText: String = "",
     val checking: Boolean = false,
+    /** Причина последней неудачной попытки подключения (показывается на главном экране). */
+    val connectError: String = "",
     // настройки
     val autoProbe: Boolean = true,
     val verifyAfter: Boolean = true,
@@ -208,7 +212,8 @@ object AppController {
 
     // ------------------------------------------------------------- утилиты
     fun log(text: String) {
-        val line = "[${timeFmt.format(Date())}] $text"
+        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
+        val line = "[$ts] $text"
         android.util.Log.d("BypassKit", text)
         _state.update { st -> st.copy(logLines = (st.logLines + line).takeLast(500)) }
     }
@@ -300,7 +305,7 @@ object AppController {
         val s = _state.value
         if (s.busy || mode == s.mode) return
         if (s.dpiScanning) cancelDpiScan(silent = true)
-        _state.update { it.copy(mode = mode) }
+        _state.update { it.copy(mode = mode, connectError = "") }
         persist()
         val titles = mapOf("dpi" to "Обход DPI", "link" to "Свой сервер", "cf" to "Cloudflare Workers")
         log("Способ подключения: ${titles[mode]}.")
@@ -309,6 +314,12 @@ object AppController {
             disable()
         } else if (mode == "dpi") {
             maybeAutoDpiCheck(startup = false)
+        } else if (mode == "link") {
+            // при включённом автоподборе сразу ищем рабочий сервер, если в этой сессии ещё не искали
+            val cur = _state.value
+            if (cur.autoProbe && cur.linkSource == "public" && !linkProbedOnce && !cur.linkLoading && cur.linkItems.isNotEmpty()) {
+                startLinkProbe()
+            }
         }
     }
 
@@ -749,7 +760,8 @@ object AppController {
                     if (err.isNotEmpty()) msg += " (часть списков не загрузилась: ${err.take(120)})"
                     log(msg)
                     done = true
-                    if (startupAutoProbe && _state.value.mode == "link" && _state.value.linkSource == "public" && !_state.value.busy) {
+                    val cur = _state.value
+                    if (cur.autoProbe && !linkProbedOnce && cur.mode == "link" && cur.linkSource == "public" && !cur.busy && !cur.linkProbing) {
                         startupAutoProbe = false
                         startLinkProbe()
                     }
@@ -804,6 +816,15 @@ object AppController {
         }
     }
 
+    private var linkProbedOnce = false
+    private var linkProbeSeq = 0
+    const val LINK_PROBE_MAX_CHECK = 48
+
+    /**
+     * Подбор сервера: несколько независимых libbox-«слотов» (свой SOCKS-порт, CommandServer
+     * и свой cache-файл) проверяют серверы параллельно. Остановка — после 4 рабочих серверов
+     * с лучшим >= 10 Мбит/с или после 48 проверенных. Типично 10–25 секунд вместо минут.
+     */
     fun startLinkProbe() {
         val s = _state.value
         if (s.busy || s.linkProbing || s.dpiScanning || s.activeMode != null || s.linkItems.isEmpty()) return
@@ -816,51 +837,88 @@ object AppController {
         }
         log("Подбор сервера: проверяю ${items.size} конфигураций (доступность и скорость)…")
         linkProbeJob = scope.launch {
-            val prober = withContext(Dispatchers.IO) { LibboxProber() }
+            val stopCount = 4
+            val stopMinKbps = 10000
+            val maxCheck = LINK_PROBE_MAX_CHECK
+            val probers = withContext(Dispatchers.IO) {
+                (0 until LibboxProber.MAX_PARALLEL).mapNotNull { slot ->
+                    runCatching { LibboxProber(slot) }.getOrNull()
+                }
+            }
+            if (probers.isEmpty()) {
+                log("Ошибка подбора: не удалось запустить проверку серверов.")
+                if (seq == linkProbeSeq) _state.update { it.copy(linkProbing = false) }
+                return@launch
+            }
             try {
-                var bestKbps = 0
-                var okCount = 0
-                var bestIdx = -1
-                // мобильные пороги ранней остановки: 3 рабочих сервера и лучший >= 8 Мбит/с
-                val stopCount = 3
-                val stopMinKbps = 8000
-                for ((i, it) in items.withIndex()) {
-                    if (!isActive || cancel.get()) break
-                    if (i >= 60) break      // мобильный предел, чтобы не ждать слишком долго
-                    val r = withContext(Dispatchers.IO) { prober.test(it.outboundJson, i) }
-                    if (!isActive || cancel.get()) break
-                    if (r.ok) {
-                        okCount++
-                        if (r.kbps > bestKbps) { bestKbps = r.kbps; bestIdx = i }
+                val nextIdx = AtomicInteger(0)
+                val done = AtomicInteger(0)
+                val okCount = AtomicInteger(0)
+                val bestKbps = AtomicInteger(0)
+                val bestIdx = AtomicInteger(-1)
+                val stop = AtomicBoolean(false)
+                coroutineScope {
+                    val jobs = probers.map { prober ->
+                        launch(Dispatchers.IO) {
+                            while (isActive && !cancel.get() && !stop.get()) {
+                                val i = nextIdx.getAndIncrement()
+                                if (i >= items.size || i >= maxCheck) break
+                                val r = try {
+                                    prober.test(items[i].outboundJson, i)
+                                } catch (e: Throwable) {
+                                    ProbeResult(false, 0, e.message ?: "ошибка")
+                                }
+                                val d = done.incrementAndGet()
+                                if (r.ok) {
+                                    okCount.incrementAndGet()
+                                    synchronized(bestKbps) {
+                                        if (r.kbps > bestKbps.get()) {
+                                            bestKbps.set(r.kbps)
+                                            bestIdx.set(i)
+                                        }
+                                    }
+                                }
+                                val ok = okCount.get()
+                                val best = bestKbps.get()
+                                withContext(Dispatchers.Main) {
+                                    if (seq == linkProbeSeq) {
+                                        _state.update { it.copy(linkProbeDone = d, linkProbeOk = ok, linkProbeBestKbps = best) }
+                                    }
+                                }
+                                if (stopCount > 0 && ok >= stopCount && best >= stopMinKbps) stop.set(true)
+                            }
+                        }
                     }
-                    _state.update { it.copy(linkProbeDone = it.linkProbeDone + 1, linkProbeOk = okCount, linkProbeBestKbps = bestKbps) }
-                    if (stopCount > 0 && okCount >= stopCount && bestKbps >= stopMinKbps) break
+                    jobs.forEach { it.join() }
                 }
-                if (bestIdx >= 0) {
-                    val cur = _state.value
-                    if (bestIdx < cur.linkItems.size) {
-                        _state.update { it.copy(linkSelected = bestIdx) }
+                if (seq == linkProbeSeq) {
+                    linkProbedOnce = true
+                    val bi = bestIdx.get()
+                    val ok = okCount.get()
+                    val checked = done.get()
+                    if (bi >= 0 && bi < _state.value.linkItems.size) {
+                        _state.update { it.copy(linkSelected = bi) }
                         persist()
+                        log("Подбор завершён: проверено $checked, рабочих $ok. Лучший — «${linkTitle()}» (${linkDetailText()}), ${"%.1f".format(bestKbps.get() / 1000.0)} Мбит/с.")
+                    } else {
+                        log("Подбор завершён: рабочих серверов не найдено (проверено $checked). Нажмите «Обновить» позже или вставьте свою ссылку.")
                     }
-                    log("Подбор завершён: проверено ${i2(_state.value.linkProbeDone)}, рабочих $okCount. Лучший — «${linkTitle()}» (${linkDetailText()}), ${"%.1f".format(bestKbps / 1000.0)} Мбит/с.")
-                } else {
-                    log("Подбор завершён: рабочих серверов не найдено (проверено ${_state.value.linkProbeDone}). Нажмите «Обновить» позже или вставьте свою ссылку.")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log("Ошибка подбора: ${e.message ?: e.javaClass.simpleName}")
             } finally {
-                withContext(Dispatchers.IO) { runCatching { prober.close() } }
+                withContext(NonCancellable + Dispatchers.IO) { probers.forEach { runCatching { it.close() } } }
                 if (seq == linkProbeSeq) _state.update { it.copy(linkProbing = false) }
             }
         }
     }
 
-    private fun i2(v: Int): Int = v
-    private var linkProbeSeq = 0
-
     fun cancelLinkProbe(silent: Boolean = false) {
         if (!_state.value.linkProbing) return
         linkProbeCancel.set(true)
+        linkProbedOnce = true
         linkProbeSeq++
         linkProbeJob?.cancel()
         if (!silent) log("Подбор сервера прерван.")
@@ -869,7 +927,9 @@ object AppController {
 
     // ================================================================== ПОДКЛЮЧЕНИЕ
     fun onVpnPermissionDenied() {
-        log("Без разрешения VPN подключение невозможно.")
+        val msg = "Без разрешения VPN подключение невозможно"
+        log("$msg.")
+        _state.update { it.copy(connectError = msg) }
     }
 
     fun onVpnPrepared() {
@@ -891,21 +951,28 @@ object AppController {
                     }
                     cancelDpiScan(silent = true)
                 }
-                if (currentDpi() == null) { log("Нет доступного способа обхода DPI."); return }
+                if (currentDpi() == null) {
+                    log("Нет доступного способа обхода DPI.")
+                    _state.update { it.copy(connectError = "Нет доступного способа обхода DPI") }
+                    return
+                }
             }
             "link" -> {
                 if (s.linkItems.isEmpty() || s.linkSelected !in s.linkItems.indices) {
                     log("Вставьте ссылку-конфигурацию или загрузите публичные серверы.")
+                    _state.update { it.copy(connectError = "Сначала загрузите список серверов или вставьте свою ссылку") }
                     return
                 }
             }
             "cf" -> {
                 if (s.cfUrl.isBlank() || !s.cfUrl.contains(".")) {
                     log("Вставьте адрес Worker вида https://имя.аккаунт.workers.dev")
+                    _state.update { it.copy(connectError = "Вставьте адрес Worker вида https://имя.аккаунт.workers.dev") }
                     return
                 }
                 if (s.cfUuid.isBlank() || s.cfPath.isBlank()) {
                     log("Не заполнены UUID или путь WS для Worker.")
+                    _state.update { it.copy(connectError = "Не заполнены UUID или путь WS для Worker") }
                     return
                 }
             }
@@ -958,9 +1025,10 @@ object AppController {
         val built = buildConfigFor(mode) ?: run { log("Не удалось собрать конфигурацию для подключения."); return }
         val (cfg, dpiArgs, protectPath) = built
         verifying = false
+        lastEngineStage = ""
         _state.update {
             it.copy(
-                busy = true, busyMode = mode, connectingText = "запуск…", ipText = "—", checkText = "",
+                busy = true, busyMode = mode, connectingText = "запуск…", ipText = "—", checkText = "", connectError = "",
             )
         }
         log("Подключение: ${modeTitle(mode)}…")
@@ -969,16 +1037,34 @@ object AppController {
         connectJob?.cancel()
         connectJob = scope.launch {
             val started = withTimeoutOrNull(30000) {
-                VpnRuntime.start(app, mode, cfg, dpiArgs, 1088, protectPath)
+                try {
+                    VpnRuntime.start(app, mode, cfg, dpiArgs, 1088, protectPath)
+                } catch (e: Throwable) {
+                    val detail = "${e.javaClass.simpleName}: ${e.message ?: ""}".take(160)
+                    log("VPN: не удалось запустить сервис: $detail")
+                    vpnEventReceived = true
+                    failConnect(mode, "не удалось запустить VPN-сервис ($detail)")
+                    return@withTimeoutOrNull true
+                }
                 while (isActive && _state.value.busy && _state.value.busyMode == mode && !vpnEventReceived) delay(50)
                 vpnEventReceived
             }
-            if (!started!! && _state.value.busy && _state.value.busyMode == mode) {
+            if (started != true && _state.value.busy && _state.value.busyMode == mode) {
                 // таймаут запуска
                 VpnRuntime.stop()
-                failConnect(mode, "превышено время ожидания запуска VPN")
+                val stage = lastEngineStage.ifEmpty { "сервис не ответил" }
+                failConnect(mode, "превышено время ожидания запуска VPN ($stage)")
             }
         }
+    }
+
+    @Volatile
+    private var lastEngineStage: String = ""
+
+    /** Этапы запуска VPN из сервиса (ByeDPI, protect-сервер, sing-box) — пишутся в журнал. */
+    fun onEngineLog(text: String) {
+        lastEngineStage = text
+        log(text)
     }
 
     @Volatile
@@ -1034,7 +1120,12 @@ object AppController {
                 vpnEventReceived = true
                 val s = _state.value
                 val m = s.busyMode ?: s.mode
-                if (s.busy) failConnect(m, ev.message) else log("VPN: ${ev.message}")
+                if (s.busy) {
+                    failConnect(m, ev.message)
+                } else {
+                    log("VPN: ${ev.message}")
+                    _state.update { it.copy(activeMode = null, ipText = "—", connectError = ev.message) }
+                }
             }
             VpnEvent.Stopped -> {
                 val s = _state.value
@@ -1043,10 +1134,23 @@ object AppController {
                 val wasVerifying = verifying
                 verifying = false
                 val pending = pendingStartMode
-                if (wasConnected) log("Отключено.")
-                else if (wasBusy && wasVerifying) log("Не удалось подключиться: VPN-ядро остановилось во время проверки связи")
-                else if (wasBusy && s.busyMode != null && pending == null) log("Не удалось подключиться: VPN-ядро остановилось при запуске")
-                _state.update { it.copy(activeMode = null, busy = false, busyMode = null, ipText = "—", connectingText = "") }
+                var errText: String? = null
+                if (wasConnected) {
+                    log("Отключено.")
+                    errText = ""
+                } else if (wasBusy && wasVerifying) {
+                    errText = "VPN-ядро остановилось во время проверки связи"
+                    log("Не удалось подключиться: $errText")
+                } else if (wasBusy && s.busyMode != null && pending == null) {
+                    errText = "VPN-ядро остановилось при запуске"
+                    log("Не удалось подключиться: $errText")
+                }
+                _state.update {
+                    it.copy(
+                        activeMode = null, busy = false, busyMode = null, ipText = "—", connectingText = "",
+                        connectError = errText ?: it.connectError,
+                    )
+                }
                 if (pending != null) {
                     pendingStartMode = null
                     if (_state.value.mode == pending && !_state.value.busy) requestEnable()
@@ -1058,7 +1162,10 @@ object AppController {
     private fun finishConnected(mode: String, knownIp: String?) {
         connectJob?.cancel()
         _state.update {
-            it.copy(activeMode = mode, busy = false, busyMode = null, connectingText = "", ipText = knownIp ?: "—")
+            it.copy(
+                activeMode = mode, busy = false, busyMode = null, connectingText = "", ipText = knownIp ?: "—",
+                connectError = "",
+            )
         }
         log("Подключено: ${modeTitle(mode)}. VPN-интерфейс активен.")
         if (knownIp != null) log("Внешний IP: $knownIp") else fetchIpAsync()
@@ -1067,7 +1174,10 @@ object AppController {
     private fun failConnect(mode: String, message: String) {
         log("Не удалось подключиться: $message")
         _state.update {
-            it.copy(busy = false, busyMode = null, activeMode = null, connectingText = "", ipText = "—")
+            it.copy(
+                busy = false, busyMode = null, activeMode = null, connectingText = "", ipText = "—",
+                connectError = message,
+            )
         }
         pendingStartMode = null
     }
@@ -1080,7 +1190,7 @@ object AppController {
                 connectJob?.cancel()
                 log("Отмена подключения…")
                 vpnEventReceived = false
-                _state.update { it.copy(busy = false, busyMode = null, activeMode = null, connectingText = "", ipText = "—") }
+                _state.update { it.copy(busy = false, busyMode = null, activeMode = null, connectingText = "", ipText = "—", connectError = "") }
                 VpnRuntime.stop()
             }
             return
@@ -1100,7 +1210,7 @@ object AppController {
         connectJob?.cancel()
         verifyJob?.cancel()
         verifying = false
-        _state.update { it.copy(busy = true, busyMode = null, connectingText = "", checkText = "") }
+        _state.update { it.copy(busy = true, busyMode = null, connectingText = "", checkText = "", connectError = "") }
         log("Отключение…")
         VpnRuntime.stop()
         // если сервис не запущен (например, завис) — сбросим состояние через таймаут

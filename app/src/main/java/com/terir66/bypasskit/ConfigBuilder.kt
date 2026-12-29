@@ -89,13 +89,27 @@ object ConfigBuilder {
         .put("strict_route", settings.strictRoute)
         .put("stack", if (settings.stack == "gvisor") "gvisor" else "mixed")
 
+    /**
+     * Прямой outbound. udp_fragment=true делает его «непустым» для detour DNS:
+     * иначе sing-box отвергает detour на пустой direct («detour to an empty direct outbound makes no sense»).
+     */
+    fun directOutbound(): JSONObject = JSONObject()
+        .put("type", "direct").put("tag", "direct").put("udp_fragment", true)
+
     fun dnsRemote(settings: Settings, detour: String = "proxy"): JSONObject = JSONObject()
         .put("type", "https")
         .put("tag", "dns-remote")
         .put("server", DOH_SERVERS[settings.doh] ?: "1.1.1.1")
         .put("detour", detour)
 
-    fun dnsLocal(): JSONObject = JSONObject().put("type", "udp").put("tag", "dns-direct").put("server", "1.1.1.1").put("server_port", 53)
+    /**
+     * Прямой DNS для резолва адресов серверов и (в режиме DPI) обычных запросов.
+     * detour="direct" — всегда через прямой outbound, не через proxy: иначе запрос
+     * к DNS уходил бы в proxy (final) и резолв адреса самого сервера зацикливался бы.
+     */
+    fun dnsLocal(): JSONObject = JSONObject()
+        .put("type", "udp").put("tag", "dns-direct").put("server", "1.1.1.1").put("server_port", 53)
+        .put("detour", "direct")
 
     fun directRules(settings: Settings): JSONArray {
         val rules = JSONArray()
@@ -140,7 +154,7 @@ object ConfigBuilder {
             .put("log", log(settings))
             .put("dns", dns)
             .put("inbounds", JSONArray().put(tun(settings)))
-            .put("outbounds", JSONArray().put(outbound).put(JSONObject().put("type", "direct").put("tag", "direct")))
+            .put("outbounds", JSONArray().put(outbound).put(directOutbound()))
             .put("route", route(baseRules(settings), "dns-direct"))
         return cfg.toString()
     }
@@ -163,12 +177,17 @@ object ConfigBuilder {
             .put("log", log(settings))
             .put("dns", dns)
             .put("inbounds", JSONArray().put(tun(settings)))
-            .put("outbounds", JSONArray().put(outbound).put(JSONObject().put("type", "direct").put("tag", "direct")))
+            .put("outbounds", JSONArray().put(outbound).put(directOutbound()))
             .put("route", route(baseRules(settings), "dns-direct"))
         return cfg.toString()
     }
 
-    /** Режим «Обход DPI»: TUN → локальный SOCKS5 ByeDPI (127.0.0.1:port). */
+    /**
+     * Режим «Обход DPI»: TUN → локальный SOCKS5 ByeDPI (127.0.0.1:port).
+     * DNS — UDP 1.1.1.1 напрямую через direct-outbound (защищённый сокет, detour=direct):
+     * не проходит через десинк ByeDPI и не зависит от DNS-сервера провайдера.
+     * DoH в этом режиме не используется: через ByeDPI TLS-сессия рвётся (ошибка сертификата).
+     */
     fun buildDpi(byedpiPort: Int, settings: Settings): String {
         val outbound = JSONObject()
             .put("type", "socks").put("tag", "proxy")
@@ -181,20 +200,28 @@ object ConfigBuilder {
             .put("log", log(settings))
             .put("dns", dns)
             .put("inbounds", JSONArray().put(tun(settings)))
-            .put("outbounds", JSONArray().put(outbound).put(JSONObject().put("type", "direct").put("tag", "direct")))
+            .put("outbounds", JSONArray().put(outbound).put(directOutbound()))
             .put("route", route(baseRules(settings), "dns-direct"))
         return cfg.toString()
     }
 
-    /** Конфиг для проверки сервера (без TUN): локальный SOCKS5 → outbound. */
+    /**
+     * Конфиг для проверки сервера (без TUN): локальный SOCKS5 → outbound.
+     * Свой файл кеша на каждый слот (socksPort): иначе параллельные libbox-инстансы
+     * блокируют общий cache.db и падают с «initialize cache-file: timeout».
+     */
     fun buildProbe(outboundJson: String, socksPort: Int): String {
         val outbound = JSONObject(outboundJson)
         outbound.put("tag", "proxy")
         val cfg = JSONObject()
             .put("log", JSONObject().put("level", "error"))
+            .put(
+                "experimental",
+                JSONObject().put("cache_file", JSONObject().put("path", "probe_cache_$socksPort.db")),
+            )
             .put("dns", JSONObject().put("servers", JSONArray().put(dnsLocal())))
             .put("inbounds", JSONArray().put(JSONObject().put("type", "socks").put("tag", "in").put("listen", "127.0.0.1").put("listen_port", socksPort)))
-            .put("outbounds", JSONArray().put(outbound).put(JSONObject().put("type", "direct").put("tag", "direct")))
+            .put("outbounds", JSONArray().put(outbound).put(directOutbound()))
             .put("route", JSONObject().put("final", "proxy").put("default_domain_resolver", JSONObject().put("server", "dns-direct")))
         return cfg.toString()
     }

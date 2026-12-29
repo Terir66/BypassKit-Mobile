@@ -1,5 +1,6 @@
 package com.terir66.bypasskit
 
+import android.util.Log
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
 import io.nekohasekai.libbox.CommandServer
@@ -22,11 +23,19 @@ import io.nekohasekai.libbox.NetworkInterfaceIterator
 
 data class ProbeResult(val ok: Boolean, val kbps: Int, val err: String = "")
 
-/** Проверка сервера (outbound) через libbox: локальный SOCKS5-вход без TUN. */
-class LibboxProber : CommandServerHandler {
+/**
+ * Проверка сервера (outbound) через libbox: локальный SOCKS5-вход без TUN.
+ * Экземпляр занимает один «слот»: свой CommandServer и свой SOCKS-порт (18611 + slot),
+ * поэтому несколько экземпляров могут проверять серверы параллельно.
+ * CommandServer.start() (сокет command.sock) не вызывается — для startOrReloadService он не нужен.
+ */
+class LibboxProber(private val slot: Int = 0) : CommandServerHandler {
     companion object {
-        private const val SOCKS_PORT = 18611
+        const val BASE_PORT = 18611
+        const val MAX_PARALLEL = 4
     }
+
+    private val port = BASE_PORT + slot
 
     private val platform = object : PlatformInterface {
         override fun autoDetectInterfaceControl(fd: Int) {}
@@ -65,52 +74,49 @@ class LibboxProber : CommandServerHandler {
         override fun usePlatformShell(): Boolean = false
     }
 
-    private val server: CommandServer = CommandServer(this, platform).also { it.start() }
+    private val server: CommandServer = CommandServer(this, platform)
 
     fun test(outboundJson: String, idx: Int): ProbeResult {
-        val t0 = System.currentTimeMillis()
-        val cfg = ConfigBuilder.buildProbe(outboundJson, SOCKS_PORT)
+        val cfg = ConfigBuilder.buildProbe(outboundJson, port)
         try {
             server.startOrReloadService(cfg, OverrideOptions())
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            Log.d("BkProbe", "slot=$slot idx=$idx start failed: ${e.javaClass.simpleName}: ${e.message}")
             return ProbeResult(false, 0, "config: ${(e.message ?: "ошибка").take(80)}")
         }
-        val tStart = System.currentTimeMillis() - t0
         // ждём, пока SOCKS-вход поднимется
         var ready = false
         val deadline = System.currentTimeMillis() + 1500
         while (System.currentTimeMillis() < deadline) {
-            if (DpiProber.portOpen(SOCKS_PORT)) {
+            if (DpiProber.portOpen(port)) {
                 ready = true
                 break
             }
             Thread.sleep(25)
         }
-        val tPort = System.currentTimeMillis() - t0
         if (!ready) {
-            android.util.Log.d("BkProbe", "idx=$idx start=${tStart}ms port=TIMEOUT(${tPort}ms)")
+            Log.d("BkProbe", "slot=$slot idx=$idx: sing-box не запустился")
             return ProbeResult(false, 0, "sing-box не запустился")
         }
         val chk = Net.socksHttp(
-            SOCKS_PORT, "cp.cloudflare.com", null, path = "/generate_204", useTls = false, method = "GET",
-            timeoutMs = 4500, port = 80,
+            port, "cp.cloudflare.com", null, path = "/generate_204", useTls = false, method = "GET",
+            timeoutMs = 4000, port = 80,
         )
-        val tChk = System.currentTimeMillis() - t0
         if (!chk.ok || chk.code !in 200..399) {
-            android.util.Log.d("BkProbe", "idx=$idx start=${tStart}ms port=${tPort}ms chk=${tChk}ms FAIL ${chk.err.ifEmpty { "HTTP ${chk.code}" }}")
-            return ProbeResult(false, 0, chk.err.ifEmpty { "HTTP ${chk.code}" })
+            val err = chk.err.ifEmpty { "HTTP ${chk.code}" }
+            Log.d("BkProbe", "slot=$slot idx=$idx FAIL $err")
+            return ProbeResult(false, 0, err)
         }
         val sp = Net.socksHttp(
-            SOCKS_PORT, "speed.cloudflare.com", null, path = "/__down?bytes=3000000", useTls = true, method = "GET",
-            timeoutMs = 5000, readBodyBytes = 3_000_000, speedTimeoutMs = 6500,
+            port, "speed.cloudflare.com", null, path = "/__down?bytes=3000000", useTls = true, method = "GET",
+            timeoutMs = 4500, readBodyBytes = 3_000_000, speedTimeoutMs = 5500,
         )
-        val tSp = System.currentTimeMillis() - t0
         var kbps = 0
         if (sp.ok && sp.code in 200..399 && sp.bytes > 0 && sp.ms > 0) {
             kbps = (sp.bytes * 8 / sp.ms).toInt()
-            android.util.Log.d("BkProbe", "idx=$idx start=${tStart}ms port=${tPort}ms chk=${tChk}ms sp=${tSp}ms OK ${kbps / 1000}Mbps")
+            Log.d("BkProbe", "slot=$slot idx=$idx OK ${kbps / 1000}Mbps (${sp.ms}ms)")
         } else {
-            android.util.Log.d("BkProbe", "idx=$idx start=${tStart}ms port=${tPort}ms chk=${tChk}ms sp=${tSp}ms OK-nospeed ${sp.err}")
+            Log.d("BkProbe", "slot=$slot idx=$idx OK-nospeed (${sp.ms}ms) ${sp.err}")
         }
         return ProbeResult(true, kbps)
     }

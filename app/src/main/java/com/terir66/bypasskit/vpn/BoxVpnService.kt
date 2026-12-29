@@ -92,6 +92,17 @@ class BoxVpnService : VpnService() {
 
     /** Создаёт VPN-интерфейс по параметрам TUN от libbox и возвращает fd для sing-box. */
     fun establishTun(options: TunOptions): Int {
+        try {
+            return establishTunInternal(options)
+        } catch (e: Throwable) {
+            val detail = "${e.javaClass.simpleName}: ${e.message ?: "ошибка"}"
+            Log.e(TAG, "establishTun failed: $detail", e)
+            throw IllegalStateException("TUN: $detail", e)
+        }
+    }
+
+    private fun establishTunInternal(options: TunOptions): Int {
+        if (prepare(this) != null) error("нет разрешения VPN — подтвердите запрос системы заново")
         val builder = Builder()
             .setSession("BypassKit")
             .setMtu(options.mtu)
@@ -169,7 +180,7 @@ class BoxVpnService : VpnService() {
                 }
             }
         }
-        val established = builder.establish() ?: error("VpnService.Builder.establish() вернул null (нет разрешения VPN)")
+        val established = builder.establish() ?: error("VpnService.Builder.establish() вернул null (VPN-разрешение отозвано?)")
         tunPfd = established
         return established.fd
     }
@@ -197,7 +208,14 @@ class BoxVpnService : VpnService() {
                 val dpiArgs = intent.getStringExtra(EXTRA_DPI_ARGS)?.takeIf { it.isNotEmpty() }
                 val dpiPort = intent.getIntExtra(EXTRA_DPI_PORT, 1088)
                 val protectPath = intent.getStringExtra(EXTRA_PROTECT_PATH)?.takeIf { it.isNotEmpty() }
-                startForegroundCompat(modeTitle(mode))
+                try {
+                    startForegroundCompat(modeTitle(mode))
+                } catch (e: Throwable) {
+                    Log.e(TAG, "startForeground failed", e)
+                    VpnRuntime.emit(VpnEvent.Error("не удалось запустить foreground-сервис: ${e.javaClass.simpleName}: ${e.message ?: ""}".take(180)))
+                    runCatching { stopSelf() }
+                    return START_NOT_STICKY
+                }
                 if (engine != null) {
                     engine?.stop(notify = false)
                     engine = null
@@ -328,8 +346,23 @@ class BoxVpnService : VpnService() {
                     startBlocking()
                 } catch (e: Throwable) {
                     Log.e(TAG, "engine start failed", e)
-                    fail((e.message ?: e.javaClass.simpleName).take(200))
+                    fail("${e.javaClass.simpleName}: ${e.message ?: "ошибка запуска"}".take(220))
                 }
+            }
+        }
+
+        private fun stage(text: String) {
+            Log.i(TAG, text)
+            runCatching { com.terir66.bypasskit.AppController.onEngineLog(text) }
+        }
+
+        private fun tailOf(file: File, lines: Int): String {
+            return try {
+                if (!file.isFile) return ""
+                val all = file.readLines().filter { it.isNotBlank() }
+                all.takeLast(lines).joinToString(" | ").replace(Regex("\\s+"), " ").take(140)
+            } catch (e: Throwable) {
+                ""
             }
         }
 
@@ -337,13 +370,19 @@ class BoxVpnService : VpnService() {
             if (dpiArgs != null) {
                 val path = protectPath
                 if (path != null) {
-                    if (ProtectServer.nativeStart(service, path)) protectStarted = true
-                    else Log.w(TAG, "protect server not started")
+                    val ok = try {
+                        ProtectServer.nativeStart(service, path)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "protect server load failed", e)
+                        fail("protect-сервер: ${e.javaClass.simpleName}: ${e.message ?: "ошибка"}".take(200))
+                        return
+                    }
+                    if (ok) protectStarted = true else stage("VPN: protect-сервер не запустился ($path)")
                 }
                 Log.i(TAG, "protect server started=$protectStarted path=$path")
                 val exe = File(service.applicationInfo.nativeLibraryDir, "libciadpi.so")
                 if (!exe.isFile) {
-                    fail("не найден libciadpi.so")
+                    fail("не найден libciadpi.so (${exe.absolutePath})")
                     return
                 }
                 val toks = com.terir66.bypasskit.DpiMethods.splitArgs(dpiArgs) ?: emptyList()
@@ -354,7 +393,12 @@ class BoxVpnService : VpnService() {
                 cmd.addAll(toks)
                 val logFile = File(service.filesDir, "byedpi.log")
                 val pb = ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
-                val p = pb.start()
+                val p = try {
+                    pb.start()
+                } catch (e: Throwable) {
+                    fail("ByeDPI не запустился: ${e.javaClass.simpleName}: ${e.message ?: ""}".take(200))
+                    return
+                }
                 byeDpi = p
                 var ready = false
                 val deadline = System.currentTimeMillis() + 3000
@@ -367,17 +411,20 @@ class BoxVpnService : VpnService() {
                     Thread.sleep(40)
                 }
                 if (!ready) {
-                    fail("ByeDPI не запустился" + (if (!p.isAlive) " (код ${runCatching { p.exitValue() }.getOrNull()})" else ""))
+                    val code = if (!p.isAlive) " (код ${runCatching { p.exitValue() }.getOrNull()})" else ""
+                    val tail = tailOf(logFile, 2)
+                    fail("ByeDPI не запустился$code${if (tail.isNotEmpty()) ": $tail" else ""}".take(240))
                     return
                 }
-                Log.i(TAG, "byedpi ready on 127.0.0.1:$dpiPort")
+                stage("VPN: ByeDPI запущен (127.0.0.1:$dpiPort)")
             }
+            stage("VPN: запуск ядра sing-box…")
             val cs = CommandServer(this, platform)
             try {
                 cs.start()
             } catch (e: Throwable) {
                 runCatching { cs.closeService() }
-                fail("sing-box: ${e.message ?: "ошибка запуска"}")
+                fail("sing-box: ${e.javaClass.simpleName}: ${e.message ?: "ошибка запуска"}".take(220))
                 return
             }
             server = cs
@@ -385,7 +432,7 @@ class BoxVpnService : VpnService() {
                 cs.startOrReloadService(configJson, OverrideOptions())
             } catch (e: Throwable) {
                 Log.e(TAG, "startOrReloadService failed", e)
-                fail("sing-box: ${e.message ?: "ошибка конфигурации"}")
+                fail("sing-box: ${e.message ?: "ошибка конфигурации"}".take(240))
                 return
             }
             try {
@@ -398,6 +445,7 @@ class BoxVpnService : VpnService() {
             } catch (e: Throwable) {
                 Log.w(TAG, "log client failed: ${e.message}")
             }
+            stage("VPN: ядро sing-box запущено")
             Log.i(TAG, "service started mode=$mode stopped=$stopped")
             if (stopped) return
             VpnRuntime.emit(VpnEvent.Connected(mode))

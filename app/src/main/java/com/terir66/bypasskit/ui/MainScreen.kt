@@ -167,9 +167,11 @@ private fun PowerCard(state: UiState) {
         }
         else -> {
             title = "Отключено"
-            detail = "Нажмите кнопку, чтобы включить VPN для всего телефона"
+            detail = if (state.connectError.isNotEmpty()) state.connectError
+            else "Нажмите кнопку, чтобы включить VPN для всего телефона"
         }
     }
+    val hasError = !busy && act == null && state.connectError.isNotEmpty()
     val ipLine = if (act != null && !busy) "Внешний IP: ${if (state.ipText.isNotEmpty()) state.ipText else "—"}" else "Внешний IP: —"
     BkCard(padding = 16) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -182,7 +184,10 @@ private fun PowerCard(state: UiState) {
                 color = if (busy) c.accentDark else c.text, textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(3.dp))
-            Text(detail, color = c.text2, fontSize = 12.5.sp, textAlign = TextAlign.Center, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                detail, color = if (hasError) c.red else c.text2, fontSize = 12.5.sp, textAlign = TextAlign.Center,
+                lineHeight = 17.sp, maxLines = if (hasError) 4 else 2, overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.height(10.dp))
             Surface(shape = RoundedCornerShape(15.dp), color = c.softBg, border = BorderStroke(1.dp, c.cardBorder)) {
                 Row(Modifier.padding(horizontal = 14.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -501,7 +506,7 @@ private fun LinkPanel(state: UiState) {
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     when {
                         state.linkProbing -> {
-                            Text("Подбор: ${state.linkProbeDone} из ${state.linkProbeTotal} · рабочих ${state.linkProbeOk}", color = c.accentDark, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, textAlign = TextAlign.Center)
+                            Text("Подбор: проверено ${state.linkProbeDone} · рабочих ${state.linkProbeOk}", color = c.accentDark, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, textAlign = TextAlign.Center)
                         }
                         state.linkLoading -> Text("Загрузка списка серверов…", color = c.text2, fontSize = 12.5.sp)
                         total == 0 && state.linkError.isNotEmpty() -> Text(state.linkError, color = c.red, fontSize = 11.5.sp, maxLines = 2, textAlign = TextAlign.Center)
@@ -522,7 +527,7 @@ private fun LinkPanel(state: UiState) {
             if (state.linkProbing) {
                 Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
-                    progress = { if (state.linkProbeTotal > 0) state.linkProbeDone.toFloat() / state.linkProbeTotal else 0f },
+                    progress = { (state.linkProbeDone.toFloat() / AppController.LINK_PROBE_MAX_CHECK).coerceIn(0f, 1f) },
                     color = c.accent, trackColor = c.accentLight, modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
                 )
                 Spacer(Modifier.height(4.dp))

@@ -57,9 +57,9 @@ object DpiProber {
         }
     }
 
-    fun freePort(start: Int): Int {
+    fun freePort(start: Int, span: Int = 25): Int {
         var p = start
-        while (p < start + 60) {
+        while (p < start + span) {
             if (!portOpen(p)) return p
             p++
         }
@@ -83,7 +83,7 @@ object DpiProber {
         if (cancel.get()) return@withContext DpiCheckResult(false, 0, 0, 0, 0, cancelled = true, err = "отменено")
         val toks = DpiMethods.splitArgs(norm)
             ?: return@withContext DpiCheckResult(false, 0, 0, 0, 0, err = "некорректная команда способа")
-        val usePort = freePort(port)
+        val usePort = freePort(port, 28)
         val t0 = System.currentTimeMillis()
         var proc: Process? = null
         val diag = StringBuilder()

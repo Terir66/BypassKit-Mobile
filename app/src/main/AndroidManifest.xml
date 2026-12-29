@@ -37,9 +37,9 @@
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
-            <meta-data
+            <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="VPN tunnel (sing-box / ByeDPI)" />
+                android:value="VPN tunnel for the user (sing-box / ByeDPI): обход DPI и подключение к личным прокси-серверам" />
         </service>
     </application>
 
