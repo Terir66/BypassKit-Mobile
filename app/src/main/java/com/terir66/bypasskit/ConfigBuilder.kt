@@ -106,9 +106,11 @@ object ConfigBuilder {
      * Прямой DNS для резолва адресов серверов и (в режиме DPI) обычных запросов.
      * detour="direct" — всегда через прямой outbound, не через proxy: иначе запрос
      * к DNS уходил бы в proxy (final) и резолв адреса самого сервера зацикливался бы.
+     * type="tcp": DNS по TCP к 1.1.1.1:53 — не теряется в UDP и не перехватывается
+     * прозрачным DNS-прокси провайдера (UDP/53 часто перехватывают и он «отвечает» мусором/таймаутами).
      */
     fun dnsLocal(): JSONObject = JSONObject()
-        .put("type", "udp").put("tag", "dns-direct").put("server", "1.1.1.1").put("server_port", 53)
+        .put("type", "tcp").put("tag", "dns-direct").put("server", "1.1.1.1").put("server_port", 53)
         .put("detour", "direct")
 
     fun directRules(settings: Settings): JSONArray {

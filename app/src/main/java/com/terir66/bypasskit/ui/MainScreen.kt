@@ -341,7 +341,7 @@ private fun DpiPanel(state: UiState, onShowAll: () -> Unit, onAdd: () -> Unit) {
 }
 
 private fun catTitle(cat: String): String = when (cat) {
-    "builtin" -> "Встроенный способ (NetFix Mobile)"
+    "builtin" -> "Встроенный способ (NetFix Mobile · ByeDPI Manager · ByeByeDPI)"
     "remote" -> "Получен с GitHub"
     else -> "Свой способ"
 }

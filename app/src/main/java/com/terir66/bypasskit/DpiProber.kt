@@ -7,6 +7,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -40,9 +41,44 @@ object DpiProber {
 
     fun exeFile(context: Context): File = File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
 
-    fun resolveAll(): Map<String, String?> {
+    private val ipCache = HashMap<String, Pair<String?, Long>>()
+    private const val IP_CACHE_MS = 5 * 60_000L
+    private const val RESOLVE_TIMEOUT_MS = 2500L
+
+    /**
+     * IPv4-адреса хостов проверки: кэш 5 минут, разрешение параллельно с таймаутом 2,5 с на хост
+     * (чтобы проверка не зависала, если DNS оператора отвечает медленно или не отвечает).
+     */
+    suspend fun resolveAll(force: Boolean = false): Map<String, String?> {
+        val now = System.currentTimeMillis()
         val out = HashMap<String, String?>()
-        for ((_, host) in CHECK_HOSTS) out[host] = Net.resolveIPv4(host)
+        val missing = ArrayList<String>()
+        synchronized(ipCache) {
+            for ((_, host) in CHECK_HOSTS) {
+                val c = ipCache[host]
+                if (!force && c != null && c.first != null && now - c.second < IP_CACHE_MS) out[host] = c.first
+                else missing.add(host)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            coroutineScope {
+                val jobs = missing.map { host ->
+                    async(Dispatchers.IO) {
+                        val ip = try {
+                            withTimeoutOrNull(RESOLVE_TIMEOUT_MS) { Net.resolveIPv4(host) }
+                        } catch (e: Exception) {
+                            null
+                        }
+                        host to ip
+                    }
+                }
+                for (j in jobs) {
+                    val (host, ip) = j.await()
+                    out[host] = ip
+                    synchronized(ipCache) { ipCache[host] = Pair(ip, now) }
+                }
+            }
+        }
         return out
     }
 
@@ -143,7 +179,9 @@ object DpiProber {
 
             var checks = runPass(CHECK_HOSTS, timeoutMs)
             val firstOk = checks.count { it.ok }
-            if (!cancel.get() && firstOk >= 8) {
+            // повтор неудачных хостов — только у перспективных способов (>= 10 из 13 с первого прохода):
+            // так подбор по всему списку идёт заметно быстрее
+            if (!cancel.get() && firstOk >= 10) {
                 val failed = checks.filter { !it.ok }.map { it.group to it.host }
                 if (failed.isNotEmpty()) {
                     val retry = runPass(failed, retryTimeoutMs).associateBy { it.host }

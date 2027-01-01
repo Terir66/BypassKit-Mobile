@@ -325,10 +325,12 @@ class BoxVpnService : VpnService() {
                     while (messageList.hasNext()) {
                         val e = messageList.next()
                         val msg = e.message ?: ""
-                        Log.i("BkCore", "[${e.level}] $msg")
                         // уровни sing-box: 0 panic, 1 fatal, 2 error, 3 warn, 4 info, 5 debug, 6 trace
                         val important = e.level <= 2
-                        if (important || (verbose && e.level <= 4)) com.terir66.bypasskit.AppController.onCoreLog(e.level, msg)
+                        if (important || (verbose && e.level <= 4)) {
+                            Log.i("BkCore", "[${e.level}] $msg")
+                            com.terir66.bypasskit.AppController.onCoreLog(e.level, msg)
+                        }
                     }
                 } catch (ex: Throwable) {
                     Log.w(TAG, "writeLogs failed", ex)
