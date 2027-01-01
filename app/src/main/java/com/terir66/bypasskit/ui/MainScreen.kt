@@ -258,7 +258,8 @@ private fun dpiStatus(state: UiState, m: DpiMethod?, res: DpiCheckResult?): Stat
     if (res == null) return StatusInfo("Не проверен — нажмите «Проверить» или «Подобрать»", c.text2, c.softBg, c.cardBorder, c.grayDot)
     if (!res.ok) return StatusInfo("Ошибка проверки: ${res.err.ifEmpty { "не удалось запустить ciadpi" }}".take(70), c.red, c.errBg, c.errBorder, c.red)
     return when {
-        res.total >= 13 -> StatusInfo("Работает · сайты 13 из 13 · YouTube ${res.yt}/6 · Discord ${res.dc}/7", c.green, c.okBg, c.okBorder, c.green)
+        // 12 из 13 — уже рабочий способ: YouTube 6/6 + Discord 6/7 либо YouTube 5/6 + Discord 7/7
+        res.total >= 12 -> StatusInfo("Работает · сайты ${res.total} из 13 · YouTube ${res.yt}/6 · Discord ${res.dc}/7", c.green, c.okBg, c.okBorder, c.green)
         res.total > 0 -> StatusInfo("Работает частично · сайты ${res.total} из 13 · YouTube ${res.yt}/6 · Discord ${res.dc}/7", c.amberText, c.warnBg, c.warnBorder, c.amber)
         else -> StatusInfo("Не работает · сайты 0 из 13 · YouTube 0/6 · Discord 0/7", c.red, c.errBg, c.errBorder, c.red)
     }
@@ -355,7 +356,7 @@ private fun MethodsSheet(state: UiState, onDismiss: () -> Unit) {
         Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth()) {
             Text("Способы обхода DPI", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(
-                "Проверено способов: ${state.dpiResults.count { it.value.ok }}, из них 13/13: ${state.dpiResults.values.count { it.ok && it.total >= 13 }}. Нажмите на способ, чтобы выбрать.",
+                "Проверено способов: ${state.dpiResults.count { it.value.ok }}, из них рабочих (≥ 12/13): ${state.dpiResults.values.count { it.ok && it.total >= 12 }}. Нажмите на способ, чтобы выбрать.",
                 color = c.text2, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
             )
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 500.dp)) {
@@ -383,7 +384,7 @@ private fun MethodsSheet(state: UiState, onDismiss: () -> Unit) {
                         when {
                             r == null -> { txt = "не проверен"; col = c.text3 }
                             !r.ok -> { txt = "ошибка"; col = c.red }
-                            r.total >= 13 -> { txt = "13/13 · ${"%.1f".format(r.ms / 1000.0)} с"; col = c.green }
+                            r.total >= 12 -> { txt = "${r.total}/13 · ${"%.1f".format(r.ms / 1000.0)} с"; col = c.green }
                             r.total > 0 -> { txt = "${r.total}/13"; col = c.amberText }
                             else -> { txt = "0/13"; col = c.red }
                         }

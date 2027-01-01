@@ -43,7 +43,7 @@ enum class Screen { Main, Settings, Log }
 data class UiState(
     val screen: Screen = Screen.Main,
     val theme: String = "light",
-    val version: String = "0.4",
+    val version: String = "0.5",
     // подключение
     val mode: String = "dpi",
     val busy: Boolean = false,
@@ -411,8 +411,12 @@ object AppController {
     const val DPI_VERIFY_MAX_ATTEMPTS = 5
     private val dpiTriedArgs = HashSet<String>()
 
-    /** Способ достаточно хорош для подключения: YouTube 6/6 и Discord не меньше 6/7. */
-    private fun dpiGoodEnough(r: DpiCheckResult): Boolean = r.ok && !r.cancelled && r.yt >= 6 && r.dc >= 6
+    /**
+     * Способ годится для подключения: 12 и более сайтов из 13 — это YouTube 6/6 + Discord 6/7
+     * либо YouTube 5/6 + Discord 7/7 (пропускаем и 5/6 по YouTube — реальная проверка связи всё равно
+     * проверит открытие YouTube через VPN).
+     */
+    fun dpiGoodEnough(r: DpiCheckResult): Boolean = r.ok && !r.cancelled && r.total >= 12
 
     fun maybeAutoDpiCheck(startup: Boolean) {
         val s = _state.value
@@ -503,7 +507,7 @@ object AppController {
         val bestSoFar = maxOf(s.dpiBest ?: 0, if (!r.cancelled) r.total else 0)
         _state.update { it.copy(dpiResults = results, dpiDone = done, dpiBest = bestSoFar) }
         if (r.ok && !r.cancelled) {
-            val mark = if (r.total >= 13) "OK " else "нет"
+            val mark = if (dpiGoodEnough(r)) "OK " else "нет"
             val fails = if (r.fails.isEmpty()) "" else " · не прошли: ${r.fails.take(3).joinToString(", ")}"
             log("[$mark] ${m.name}: сайты ${r.total}/13 (YouTube ${r.yt}/6, Discord ${r.dc}/7) · ${r.ms / 1000.0} с$fails")
         } else if (!r.ok) {
@@ -513,7 +517,7 @@ object AppController {
             // одиночная проверка: НЕ запускаем автоматически перебор всего списка
             if (r.ok && !r.cancelled) finishDpiScan(seq, single, todo, emptyMap(), winnerArgs = m.args)
         } else if (dpiGoodEnough(r)) {
-            // достаточно для подключения (YouTube 6/6 и Discord >= 6/7) — останавливаем подбор
+            // достаточно для подключения (12+ из 13, в т.ч. YouTube 5/6 при Discord 7/7) — останавливаем подбор
             stopScan.set(true)
             finishDpiScan(seq, single, todo, emptyMap(), winnerArgs = m.args)
         }
@@ -570,7 +574,7 @@ object AppController {
                 persist()
             }
             log("Подбор способа завершён: проверено $checked из ${todo.size}, лучший — «${m?.name ?: "способ"}» — сайты ${best.total} из 13 (YouTube ${best.yt}/6, Discord ${best.dc}/7), ${best.ms / 1000.0} с.")
-            if (!dpiGoodEnough(best)) log("Способ с YouTube 6/6 и Discord 6/7 не найден — выбран лучший из проверенных (дальше проверю его через VPN).")
+            if (!dpiGoodEnough(best)) log("Способ с 12 из 13 сайтов не найден — выбран лучший из проверенных (дальше проверю его через VPN).")
         } else {
             log("Подбор способа завершён: рабочих способов не найдено (проверено $checked из ${todo.size}).")
         }
